@@ -27,6 +27,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.ui.graphics.StrokeCap
@@ -459,6 +461,15 @@ private fun CrossPairApp(
         initialPage = TOOLBAR_TABS.indexOf(CrossPairTab.HOME),
         pageCount = { TOOLBAR_TABS.size },
     )
+
+    // A share must land on the Home screen so the staged files and send sheet
+    // are visible, even if the app was on another tab.
+    LaunchedEffect(sharedUris.value) {
+        if (sharedUris.value.isNotEmpty() && tab != CrossPairTab.HOME) {
+            tab = CrossPairTab.HOME
+            pagerState.animateScrollToPage(TOOLBAR_TABS.indexOf(CrossPairTab.HOME))
+        }
+    }
     val topAppBarState = rememberTopAppBarState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(topAppBarState)
     LaunchedEffect(tab) {
@@ -998,6 +1009,10 @@ private fun HomeScreen(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    // The transfer dialog (Nearby Phones > phone > file list). sheetOpen keeps it showing while
+    // the phone is being changed (sheetPeer == null), so the queued files are never lost.
+    var sheetOpen by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf(false) }
     var sheetPeer by remember { mutableStateOf<Peer?>(null) }
     var sheetItems by remember { mutableStateOf<List<StagedItem>>(emptyList()) }
     var cameraFile by remember { mutableStateOf<File?>(null) }
@@ -1021,17 +1036,33 @@ private fun HomeScreen(
         }
     }
 
+    fun openPeer(peer: Peer) {
+        // Changing the phone keeps the queue; only dismissing the dialog clears it.
+        sheetPeer = peer
+        choosing = false
+        sheetOpen = true
+    }
+
+    // Files shared from another app go straight into the same transfer dialog as the
+    // in-app picker: transfer mode is turned on only if it is not already on, the files
+    // are added to the existing queue (if any), and the dialog opens already assigned
+    // to a phone. The phone can still be changed from inside the dialog.
     LaunchedEffect(sharedUris.value) {
         val incoming = sharedUris.value
         if (incoming.isNotEmpty()) {
             sharedUris.value = emptyList()
+            if (controller.kernel.state != MonitorState.MONITOR && !controller.modeSwitching) {
+                controller.enterTransferMode()
+            }
             addUris(incoming)
+            if (sheetPeer == null) {
+                val ready = controller.peers.filter { it.airdropReady }
+                val auto = ready.firstOrNull { controller.isPinned(it.mac) }
+                    ?: ready.singleOrNull()
+                if (auto != null) sheetPeer = auto
+            }
+            sheetOpen = true
         }
-    }
-
-    fun openPeer(peer: Peer) {
-        if (sheetPeer?.mac != peer.mac) sheetItems = emptyList()
-        sheetPeer = peer
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -1152,6 +1183,7 @@ private fun HomeScreen(
                     peers = peers,
                     selectedMac = sheetPeer?.mac,
                     isPinned = { controller.isPinned(it) },
+                    onTogglePin = { controller.togglePinned(it.mac) },
                     onPeerClick = { openPeer(it) },
                     scanningPaused = controller.settings.pauseDiscoveryDuringTransfer &&
                         (controller.sending || controller.receiveTransferring),
@@ -1319,36 +1351,49 @@ private fun HomeScreen(
         }
     }
 
-    sheetPeer?.let { peer ->
+    if (sheetOpen) {
         // The sheet stays open when the phone drops out of range. It keeps the last known
         // details, shows a "waiting" state and picks the live data up again if the phone returns.
-        val livePeer = controller.peers.firstOrNull {
-            it.mac == peer.mac
-        }
+        val assigned = sheetPeer
+        val livePeer = assigned?.let { p -> controller.peers.firstOrNull { it.mac == p.mac } }
         PeerActionsSheet(
-            peer = livePeer ?: peer,
-            lost = livePeer == null,
+            peer = livePeer ?: assigned,
+            lost = assigned != null && livePeer == null,
             channel = if (controller.kernel.state == MonitorState.MONITOR) {
                 controller.lockedChannel
             } else {
                 null
             },
             items = sheetItems,
-            pinned = controller.isPinned(peer.mac),
+            choosing = choosing,
+            nearbyPeers = controller.peers
+                .filter { it.airdropReady }
+                .sortedWith(compareByDescending<Peer> { controller.isPinned(it.mac) }),
+            isPinned = { controller.isPinned(it) },
+            scanningPaused = controller.settings.pauseDiscoveryDuringTransfer &&
+                (controller.sending || controller.receiveTransferring),
             onDismiss = {
+                sheetOpen = false
                 sheetPeer = null
+                choosing = false
                 sheetItems = emptyList()
             },
-            onTogglePin = { controller.togglePinned(peer.mac) },
+            onChangePeer = { choosing = true },
+            onPickPeer = { openPeer(it) },
+            onCloseChooser = { choosing = false },
             onRemoveItem = { item -> sheetItems = sheetItems - item },
-            onAddFiles = { beginAction(peer, PeerAction.FILES) },
-            onAction = { action -> beginAction(peer, action) },
+            onAddFiles = { assigned?.let { beginAction(it, PeerAction.FILES) } },
+            onAction = { action -> assigned?.let { beginAction(it, action) } },
             stagingJobs = controller.stagingJobs,
             onRemoveStaging = { controller.cancelStagingJob(it) },
             onSend = {
-                controller.selectPeer(peer)
-                controller.sendStaged(sheetItems.map { it.path to it.name })
+                assigned?.let { peer ->
+                    controller.selectPeer(peer)
+                    controller.sendStaged(sheetItems.map { it.path to it.name })
+                }
+                sheetOpen = false
                 sheetPeer = null
+                choosing = false
                 sheetItems = emptyList()
             },
         )
@@ -3109,6 +3154,9 @@ private fun IncomingRequestDialog(controller: CrossPairController) {
 }
 
 /** Space the list keeps free at its end so the last row can scroll clear of the attach buttons. */
+/** Sheet content margin (20dp) minus the 16dp the FloatingActionButtonMenu adds on its own. */
+private val AttachMenuEndPadding = 4.dp
+
 private val AttachBarClearance = 88.dp
 
 /** Height of the soft fade that keeps rows from colliding visually with the attach buttons. */
@@ -3183,16 +3231,47 @@ private fun SheetState.topOffsetPx(): Int {
     return if (offset.isNaN()) 0 else offset.roundToInt()
 }
 
+/**
+ * Measures its content at the part of the sheet that is actually on screen. The sheet is laid
+ * out at full height and translated down while partially expanded; sizing to the visible part
+ * keeps lists, fades and buttons aligned to the real bottom edge in every state.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+private fun Modifier.sheetVisibleHeight(sheetState: SheetState): Modifier = this.layout { measurable, constraints ->
+    val bounded = constraints.hasBoundedHeight
+    val full = if (bounded) constraints.maxHeight else 0
+    val childConstraints = if (bounded) {
+        val visible = (full - sheetState.topOffsetPx()).coerceIn(constraints.minHeight, full)
+        constraints.copy(minHeight = visible, maxHeight = visible)
+    } else {
+        constraints
+    }
+    val placeable = measurable.measure(childConstraints)
+    layout(placeable.width, if (bounded) full else placeable.height) {
+        placeable.place(0, 0)
+    }
+}
+
+/**
+ * The one transfer dialog. It has two pages that slide inside the same sheet: the file list
+ * for the assigned phone, and a phone chooser ("Change"). The queue is never touched by
+ * switching pages. [peer] is null while no phone is assigned yet, which shows the chooser.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PeerActionsSheet(
-    peer: Peer,
+    peer: Peer?,
     lost: Boolean = false,
     channel: Int?,
     items: List<StagedItem>,
-    pinned: Boolean,
+    choosing: Boolean,
+    nearbyPeers: List<Peer>,
+    isPinned: (String) -> Boolean,
+    scanningPaused: Boolean,
     onDismiss: () -> Unit,
-    onTogglePin: () -> Unit,
+    onChangePeer: () -> Unit,
+    onPickPeer: (Peer) -> Unit,
+    onCloseChooser: () -> Unit,
     onRemoveItem: (StagedItem) -> Unit,
     onAddFiles: () -> Unit,
     onAction: (PeerAction) -> Unit,
@@ -3203,6 +3282,10 @@ private fun PeerActionsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     var fabExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val showChooser = choosing || peer == null
+    // Keep the last phone so the file page can finish sliding out after the phone is cleared.
+    var shownPeer by remember { mutableStateOf(peer) }
+    if (peer != null) shownPeer = peer
 
     // The attach menu stacks seven chips above the buttons. That needs more room than the
     // partially expanded sheet has, so grow the sheet while the menu opens.
@@ -3211,6 +3294,7 @@ private fun PeerActionsSheet(
             sheetState.expand()
         }
     }
+    LaunchedEffect(showChooser) { if (showChooser) fabExpanded = false }
 
     // contentWindowInsets is left at the Material default on purpose: the sheet consumes the
     // status-bar inset as it reaches the top, so the drag handle no longer sits under the clock.
@@ -3224,27 +3308,235 @@ private fun PeerActionsSheet(
         sheetGesturesEnabled = !fabExpanded,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        PeerSheetContent(
-            peer = peer,
-            lost = lost,
-            channel = channel,
-            selectedItems = items,
-            pinned = pinned,
-            listState = listState,
-            sheetState = sheetState,
-            fabExpanded = fabExpanded,
-            onFabExpandedChange = { fabExpanded = it },
-            onTogglePin = onTogglePin,
-            onRemoveItem = onRemoveItem,
-            onAddFiles = onAddFiles,
-            onAction = onAction,
-            onSend = onSend,
-            stagingJobs = stagingJobs,
-            onRemoveStaging = onRemoveStaging,
-        )
+        // Back leaves the chooser and returns to the file list when a phone is assigned.
+        BackHandler(enabled = showChooser && peer != null) { onCloseChooser() }
+        AnimatedContent(
+            targetState = showChooser,
+            transitionSpec = {
+                val move = tween<IntOffset>(durationMillis = 340, easing = FastOutSlowInEasing)
+                if (targetState) {
+                    (slideInHorizontally(move) { it } + fadeIn(tween(220)))
+                        .togetherWith(slideOutHorizontally(move) { -it / 3 } + fadeOut(tween(160)))
+                } else {
+                    (slideInHorizontally(move) { -it / 3 } + fadeIn(tween(220)))
+                        .togetherWith(slideOutHorizontally(move) { it } + fadeOut(tween(160)))
+                }
+            },
+            label = "peerSheetPage",
+        ) { chooser ->
+            if (chooser) {
+                PeerChooserContent(
+                    peers = nearbyPeers,
+                    currentMac = shownPeer?.mac,
+                    queuedCount = items.size + stagingJobs.size,
+                    channel = channel,
+                    isPinned = isPinned,
+                    scanningPaused = scanningPaused,
+                    canGoBack = peer != null,
+                    onBack = onCloseChooser,
+                    onPick = onPickPeer,
+                    modifier = Modifier.fillMaxWidth().sheetVisibleHeight(sheetState),
+                )
+            } else {
+                shownPeer?.let { current ->
+                    PeerSheetContent(
+                        peer = current,
+                        lost = lost,
+                        channel = channel,
+                        selectedItems = items,
+                        listState = listState,
+                        sheetState = sheetState,
+                        fabExpanded = fabExpanded,
+                        onFabExpandedChange = { fabExpanded = it },
+                        onChangePeer = onChangePeer,
+                        onRemoveItem = onRemoveItem,
+                        onAddFiles = onAddFiles,
+                        onAction = onAction,
+                        onSend = onSend,
+                        stagingJobs = stagingJobs,
+                        onRemoveStaging = onRemoveStaging,
+                    )
+                }
+            }
+        }
     }
 }
 
+@Composable
+private fun peerAvatarColors(peer: Peer): Triple<Color, Color, Int> {
+    val colors = MaterialTheme.colorScheme
+    return when (peer.devclass) {
+        2 -> Triple(colors.tertiaryContainer, colors.onTertiaryContainer, R.drawable.ic_smartphone)
+        1 -> Triple(colors.secondaryContainer, colors.onSecondaryContainer, R.drawable.ic_computer)
+        else -> Triple(colors.primaryContainer, colors.onPrimaryContainer, R.drawable.ic_wifi_tethering)
+    }
+}
+
+/** Second page of the transfer dialog: pick which nearby phone receives the queue. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PeerChooserContent(
+    peers: List<Peer>,
+    currentMac: String?,
+    queuedCount: Int,
+    channel: Int?,
+    isPinned: (String) -> Boolean,
+    scanningPaused: Boolean,
+    canGoBack: Boolean,
+    onBack: () -> Unit,
+    onPick: (Peer) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = if (canGoBack) 8.dp else 20.dp,
+                    end = 20.dp,
+                    top = 2.dp,
+                    bottom = 12.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (canGoBack) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_expand_less),
+                        contentDescription = "Back",
+                        tint = colors.onSurface,
+                        modifier = Modifier.graphicsLayer { rotationZ = -90f },
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (canGoBack) "Change phone" else "Send to which phone?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = if (queuedCount > 0) {
+                        "$queuedCount file${if (queuedCount == 1) "" else "s"} queued"
+                    } else {
+                        "Pick a nearby phone"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp + navInset),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (peers.isEmpty()) {
+                    // Same card as the Nearby Airdrop section on the home screen.
+                    item(key = "chooser-empty") {
+                        EmptyPeopleCard(Modifier.animateItem())
+                    }
+                }
+                items(peers, key = { it.mac }) { peer ->
+                    val current = peer.mac == currentMac
+                    val (avatarColor, avatarTint, icon) = peerAvatarColors(peer)
+                    Surface(
+                        onClick = { onPick(peer) },
+                        shape = MaterialTheme.shapes.large,
+                        color = if (current) colors.primaryContainer else colors.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth().animateItem(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(shape = CircleShape, color = avatarColor, modifier = Modifier.size(40.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        painter = painterResource(icon),
+                                        contentDescription = null,
+                                        tint = avatarTint,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = if (peer.hasDisplayName()) peer.displayName() else "Nearby phone",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (current) colors.onPrimaryContainer else colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = peerSubtitle(peer, channel),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (current) {
+                                        colors.onPrimaryContainer.copy(alpha = 0.72f)
+                                    } else {
+                                        colors.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isPinned(peer.mac)) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_pin),
+                                    contentDescription = "Pinned",
+                                    tint = colors.primary,
+                                    modifier = Modifier.padding(start = 8.dp).size(16.dp),
+                                )
+                            }
+                            if (current) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check_circle),
+                                    contentDescription = "Selected",
+                                    tint = colors.primary,
+                                    modifier = Modifier.padding(start = 8.dp).size(22.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                // Scanning sits at the very bottom of the list, like the home screen row.
+                if (peers.isNotEmpty() && !scanningPaused) {
+                    item(key = "chooser-scanning") {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().animateItem(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ScanningPeerTile()
+                        }
+                    }
+                }
+            }
+
+            // Same soft fade as the file list, running down to the bottom of the screen.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(AttachFadeHeight + navInset)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                colors.surfaceContainerLow.copy(alpha = 0f),
+                                colors.surfaceContainerLow,
+                            ),
+                        ),
+                    ),
+            )
+        }
+    }
+}
+
+/** First page of the transfer dialog: assigned phone, its files, and the attach controls. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PeerSheetContent(
@@ -3252,12 +3544,11 @@ private fun PeerSheetContent(
     lost: Boolean = false,
     channel: Int?,
     selectedItems: List<StagedItem>,
-    pinned: Boolean,
     listState: LazyListState,
     sheetState: SheetState,
     fabExpanded: Boolean,
     onFabExpandedChange: (Boolean) -> Unit,
-    onTogglePin: () -> Unit,
+    onChangePeer: () -> Unit = {},
     onRemoveItem: (StagedItem) -> Unit,
     onAddFiles: () -> Unit,
     onAction: (PeerAction) -> Unit,
@@ -3266,31 +3557,14 @@ private fun PeerSheetContent(
     onRemoveStaging: (Long) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
-    var largeHeaderHeightPx by remember { mutableIntStateOf(0) }
+    var headerHeightPx by remember { mutableIntStateOf(0) }
+    val headerHeight = with(LocalDensity.current) { headerHeightPx.toDp() }
+    // The sheet draws behind the system navigation bar, so everything pinned to the bottom
+    // (fade, rows' end padding, attach buttons) has to add that inset itself.
+    val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     // Registered inside the sheet window so Back closes the menu before it dismisses the sheet.
     BackHandler(enabled = fabExpanded) { onFabExpandedChange(false) }
-
-    // 0f = large header fully visible, 1f = large header scrolled away and the compact header
-    // fully shown. The value is scroll-linked, so the swap animates with the finger.
-    val headerCollapse = remember(listState) {
-        derivedStateOf {
-            val height = largeHeaderHeightPx
-            when {
-                listState.firstVisibleItemIndex > 0 -> 1f
-                height <= 0 -> 0f
-                else -> {
-                    val start = height * 0.35f
-                    val end = height * 0.85f
-                    ((listState.firstVisibleItemScrollOffset - start) / (end - start))
-                        .coerceIn(0f, 1f)
-                }
-            }
-        }
-    }
-    val compactShown by remember(headerCollapse) {
-        derivedStateOf { headerCollapse.value > 0.01f }
-    }
 
     // Fade the buttons out while the sheet is being dismissed so they don't hang in the air.
     val attachAlpha = animateFloatAsState(
@@ -3306,52 +3580,13 @@ private fun PeerSheetContent(
         label = "attach alpha",
     )
 
-    // The sheet is laid out at full height and then translated down while it is partially
-    // expanded. Sizing the content to the part that is actually on screen keeps the list
-    // viewport, the bottom fade and the attach buttons aligned to the real bottom edge in
-    // every state, without any counter-offset hack on the buttons.
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .layout { measurable, constraints ->
-                val bounded = constraints.hasBoundedHeight
-                val full = if (bounded) constraints.maxHeight else 0
-                val childConstraints = if (bounded) {
-                    val visible = (full - sheetState.topOffsetPx())
-                        .coerceIn(constraints.minHeight, full)
-                    constraints.copy(minHeight = visible, maxHeight = visible)
-                } else {
-                    constraints
-                }
-                val placeable = measurable.measure(childConstraints)
-                layout(placeable.width, if (bounded) full else placeable.height) {
-                    placeable.place(0, 0)
-                }
-            },
-    ) {
+    Box(modifier = Modifier.fillMaxWidth().sheetVisibleHeight(sheetState)) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = AttachBarClearance),
+            contentPadding = PaddingValues(top = headerHeight + 4.dp, bottom = AttachBarClearance + navInset),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item(key = "largePeerHeader") {
-                Box(
-                    modifier = Modifier
-                        .onSizeChanged { largeHeaderHeightPx = it.height }
-                        .graphicsLayer { alpha = 1f - headerCollapse.value },
-                ) {
-                    LargePeerHeader(
-                        peer = peer,
-                        lost = lost,
-                        channel = channel,
-                        itemCount = selectedItems.size,
-                        pinned = pinned,
-                        onTogglePin = onTogglePin,
-                        onSend = onSend,
-                    )
-                }
-            }
             // The group is always in the list, so a removed last row can still shrink away.
             item(key = "files-group") {
                 FilesGroup(
@@ -3376,7 +3611,7 @@ private fun PeerSheetContent(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .height(AttachFadeHeight)
+                .height(AttachFadeHeight + navInset)
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
@@ -3387,24 +3622,19 @@ private fun PeerSheetContent(
                 ),
         )
 
-        // Small header, cross-faded in as the large one scrolls away. It stays pinned to the
-        // top of the visible sheet area in both the partially and fully expanded states.
-        if (compactShown) {
-            CompactPeerHeader(
-                peer = peer,
-                lost = lost,
-                channel = channel,
-                itemCount = selectedItems.size,
-                onSend = onSend,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .graphicsLayer {
-                        val progress = headerCollapse.value
-                        alpha = progress
-                        translationY = -(1f - progress) * 10.dp.toPx()
-                    },
-            )
-        }
+        // One fixed header: phone on the left, "Change" on the right, Send underneath.
+        PeerHeaderBar(
+            peer = peer,
+            lost = lost,
+            channel = channel,
+            itemCount = selectedItems.size + stagingJobs.size,
+            showDivider = listState.canScrollBackward,
+            onChangePeer = onChangePeer,
+            onSend = onSend,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .onSizeChanged { headerHeightPx = it.height },
+        )
 
         AttachScrim(
             visible = fabExpanded,
@@ -3414,7 +3644,12 @@ private fun PeerSheetContent(
         AttachControls(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 20.dp, bottom = 16.dp)
+                // Clear the system navigation buttons, then use the same 20dp margin as the
+                // rest of the sheet.
+                .navigationBarsPadding()
+                // FloatingActionButtonMenu already insets its button 16dp from the end, so only
+                // the remainder is added to land on the sheet's 20dp content margin.
+                .padding(end = AttachMenuEndPadding, bottom = 16.dp)
                 .graphicsLayer { alpha = attachAlpha.value },
             fabExpanded = fabExpanded,
             onFabExpandedChange = onFabExpandedChange,
@@ -3426,191 +3661,90 @@ private fun PeerSheetContent(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun LargePeerHeader(
+private fun PeerHeaderBar(
     peer: Peer,
-    lost: Boolean = false,
+    lost: Boolean,
     channel: Int?,
     itemCount: Int,
-    pinned: Boolean,
-    onTogglePin: () -> Unit,
-    onSend: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val avatarColor = when (peer.devclass) {
-        2 -> colors.tertiaryContainer
-        1 -> colors.secondaryContainer
-        else -> colors.primaryContainer
-    }
-    val avatarTint = when (peer.devclass) {
-        2 -> colors.onTertiaryContainer
-        1 -> colors.onSecondaryContainer
-        else -> colors.onPrimaryContainer
-    }
-    val icon = when (peer.devclass) {
-        2 -> R.drawable.ic_smartphone
-        1 -> R.drawable.ic_computer
-        else -> R.drawable.ic_wifi_tethering
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = avatarColor,
-            modifier = Modifier.size(46.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                // Swaps to a loading indicator while the phone is out of range, as if waiting
-                // for the signal to come back.
-                Crossfade(targetState = lost, label = "peer avatar") { isLost ->
-                    if (isLost) {
-                        LoadingIndicator(
-                            modifier = Modifier.size(24.dp),
-                            color = avatarTint,
-                        )
-                    } else {
-                        Icon(
-                            painter = painterResource(icon),
-                            contentDescription = null,
-                            tint = avatarTint,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-            }
-        }
-        Text(
-            text = peer.displayName(),
-            style = MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp, lineHeight = 24.sp),
-            color = colors.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = if (lost) PEER_LOST_MESSAGE else peerSubtitle(peer, channel),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (lost) colors.error else colors.onSurfaceVariant,
-        )
-        TextButton(
-            onClick = onTogglePin,
-            modifier = Modifier.heightIn(min = 34.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_pin),
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(if (pinned) "Pinned phone" else "Pin this phone")
-        }
-        Button(
-            onClick = onSend,
-            enabled = itemCount > 0 && !lost && peer.airdropReady,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_send),
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(if (itemCount == 0) "Send" else "Send $itemCount files")
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun CompactPeerHeader(
-    peer: Peer,
-    lost: Boolean = false,
-    channel: Int?,
-    itemCount: Int,
+    showDivider: Boolean,
+    onChangePeer: () -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val avatarColor = when (peer.devclass) {
-        2 -> colors.tertiaryContainer
-        1 -> colors.secondaryContainer
-        else -> colors.primaryContainer
-    }
-    val avatarTint = when (peer.devclass) {
-        2 -> colors.onTertiaryContainer
-        1 -> colors.onSecondaryContainer
-        else -> colors.onPrimaryContainer
-    }
-    val icon = when (peer.devclass) {
-        2 -> R.drawable.ic_smartphone
-        1 -> R.drawable.ic_computer
-        else -> R.drawable.ic_wifi_tethering
-    }
-    Surface(
-        color = colors.surfaceContainerLow,
-        modifier = modifier.fillMaxWidth(),
-    ) {
+    val (avatarColor, avatarTint, icon) = peerAvatarColors(peer)
+    Surface(color = colors.surfaceContainerLow, modifier = modifier.fillMaxWidth()) {
         Column {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = avatarColor,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Crossfade(targetState = lost, label = "peer avatar compact") { isLost ->
-                            if (isLost) {
-                                LoadingIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = avatarTint,
-                                )
-                            } else {
-                                Icon(
-                                    painter = painterResource(icon),
-                                    contentDescription = null,
-                                    tint = avatarTint,
-                                    modifier = Modifier.size(17.dp),
-                                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = CircleShape, color = avatarColor, modifier = Modifier.size(44.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            // Swaps to a loading indicator while the phone is out of range.
+                            Crossfade(targetState = lost, label = "peer avatar") { isLost ->
+                                if (isLost) {
+                                    LoadingIndicator(modifier = Modifier.size(24.dp), color = avatarTint)
+                                } else {
+                                    Icon(
+                                        painter = painterResource(icon),
+                                        contentDescription = null,
+                                        tint = avatarTint,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
                         }
                     }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = peer.displayName(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (lost) PEER_LOST_MESSAGE else peerSubtitle(peer, channel),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (lost) colors.error else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = onChangePeer,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("Change")
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = peer.displayName(),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (lost) PEER_LOST_MESSAGE else peerSubtitle(peer, channel),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (lost) colors.error else colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                FilledTonalButton(
+                Button(
                     onClick = onSend,
                     enabled = itemCount > 0 && !lost && peer.airdropReady,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (itemCount == 0) "Send" else "Send $itemCount")
+                    Icon(
+                        painter = painterResource(R.drawable.ic_send),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when (itemCount) {
+                            0 -> "Send"
+                            1 -> "Send 1 file"
+                            else -> "Send $itemCount files"
+                        },
+                    )
                 }
             }
-            HorizontalDivider(color = colors.outlineVariant)
+            if (showDivider) HorizontalDivider(color = colors.outlineVariant)
         }
     }
 }
@@ -4405,6 +4539,7 @@ private fun NearbyPeersSection(
     onPeerClick: (Peer) -> Unit,
     scanningPaused: Boolean,
     modifier: Modifier = Modifier,
+    onTogglePin: ((Peer) -> Unit)? = null,
 ) {
     // Keep the last non-empty list around so the row can still render while it fades out.
     val lastPeers = remember { arrayOf(peers) }
@@ -4442,6 +4577,7 @@ private fun NearbyPeersSection(
                             peer = peer,
                             selected = selectedMac == peer.mac,
                             pinned = isPinned(peer.mac),
+                            onTogglePin = onTogglePin?.let { toggle -> { toggle(peer) } },
                             onClick = { onPeerClick(peer) },
                             modifier = itemModifier,
                         )
@@ -4763,6 +4899,7 @@ private fun PeerCard(
     peer: Peer,
     selected: Boolean,
     pinned: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -4804,6 +4941,7 @@ private fun PeerCard(
             defaultElevation = if (selected) 0.dp else 1.dp,
         ),
     ) {
+      Box {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4824,16 +4962,6 @@ private fun PeerCard(
                             modifier = Modifier.size(23.dp),
                         )
                     }
-                }
-                if (pinned) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_pin),
-                        contentDescription = "Pinned",
-                        tint = surface.primary,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .size(18.dp),
-                    )
                 }
             }
             Spacer(Modifier.height(7.dp))
@@ -4868,6 +4996,29 @@ private fun PeerCard(
                 )
             }
         }
+        // Pin lives on the card itself: tap the pin to keep this phone first in the list.
+        if (onTogglePin != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onTogglePin),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_pin),
+                    contentDescription = if (pinned) "Unpin phone" else "Pin phone",
+                    tint = if (pinned) {
+                        surface.primary
+                    } else {
+                        contentColor.copy(alpha = 0.4f)
+                    },
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+      }
     }
 }
 
@@ -6375,12 +6526,10 @@ private fun PeerSheetPreview(itemCount: Int, menuExpanded: Boolean) {
                 peer = Peer("preview", "iPhone", 2, -36),
                 channel = 149,
                 selectedItems = items,
-                pinned = false,
                 listState = rememberLazyListState(),
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
                 fabExpanded = menuExpanded,
                 onFabExpandedChange = {},
-                onTogglePin = {},
                 onRemoveItem = {},
                 onAddFiles = {},
                 onAction = {},

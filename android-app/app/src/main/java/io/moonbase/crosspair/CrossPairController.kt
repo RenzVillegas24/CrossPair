@@ -443,6 +443,10 @@ class CrossPairController(private val context: Context) {
 
     private val ble = BleAdvertiser(context)
 
+    fun clearSelectedPeer() {
+        selectedMac = null
+    }
+
     val selectedPeer: Peer?
         get() = selectedMac?.let { mac ->
             peers.firstOrNull { it.mac.equals(mac, ignoreCase = true) && it.airdropReady }
@@ -1382,6 +1386,10 @@ class CrossPairController(private val context: Context) {
                     onReady(result, job.id)
                     ready++
                 }
+            } catch (e: Exception) {
+                // A revoked or never-granted URI must become an error row,
+                // never an app crash.
+                sendMessage = "Couldn't read ${job.name}: ${e.message ?: "permission denied"}"
             } finally {
                 stagingJobs = stagingJobs.filterNot { it.id == job.id }
             }
@@ -4252,23 +4260,31 @@ class CrossPairController(private val context: Context) {
     }
 
     private fun querySize(uri: Uri): Long? {
-        var result: Long? = null
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val index = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
-                result = cursor.getLong(index)
+        return try {
+            var result: Long? = null
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
+                    result = cursor.getLong(index)
+                }
             }
+            result
+        } catch (_: Exception) {
+            null
         }
-        return result
     }
 
     private fun queryDisplayName(uri: Uri): String? {
-        var result: String? = null
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (index >= 0 && cursor.moveToFirst()) result = cursor.getString(index)
+        return try {
+            var result: String? = null
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0 && cursor.moveToFirst()) result = cursor.getString(index)
+            }
+            result
+        } catch (_: Exception) {
+            null
         }
-        return result
     }
 
     private fun between(text: String, start: String, end: String): String {
