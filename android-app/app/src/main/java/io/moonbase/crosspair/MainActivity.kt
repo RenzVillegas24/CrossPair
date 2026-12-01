@@ -153,6 +153,7 @@ import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -246,6 +247,7 @@ import kotlin.coroutines.resume
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: CrossPairController
+    private val sharedUris = mutableStateOf<List<Uri>>(emptyList())
     private var mediaAccessResult: CompletableDeferred<Boolean>? = null
     private val mediaAccessLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -271,6 +273,7 @@ class MainActivity : ComponentActivity() {
         controller = CrossPairControllerHolder.current
             ?: CrossPairController(applicationContext).also { CrossPairControllerHolder.current = it }
         handleNotificationIntent(intent)
+        handleShareIntent(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
                 android.graphics.Color.TRANSPARENT,
@@ -314,7 +317,7 @@ class MainActivity : ComponentActivity() {
                     showSplash = false
                 }
                 Box(Modifier.fillMaxSize()) {
-                    CrossPairApp(controller = controller, scope = scope)
+                    CrossPairApp(controller = controller, scope = scope, sharedUris = sharedUris)
                     AnimatedVisibility(
                         visible = showSplash,
                         exit = fadeOut(tween(500)) + scaleOut(tween(500), targetScale = 1.06f),
@@ -340,6 +343,40 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleNotificationIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /**
+     * Stages files sent from another app's share sheet. They follow the same
+     * queue as the in-app picker: the user selects the iPhone, then sends.
+     */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val incoming = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { incoming.add(it) }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { incoming.addAll(it) }
+            }
+            else -> return
+        }
+        if (incoming.isEmpty()) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { incoming.add(it) }
+                }
+            }
+        }
+        if (incoming.isNotEmpty()) {
+            sharedUris.value = sharedUris.value + incoming
+        }
+        // A recreated activity must not re-stage the same share.
+        intent.action = null
     }
 
     override fun onDestroy() {
@@ -412,7 +449,11 @@ private val TOOLBAR_TABS = listOf(CrossPairTab.LOGS, CrossPairTab.HOME, CrossPai
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CrossPairApp(controller: CrossPairController, scope: CoroutineScope) {
+private fun CrossPairApp(
+    controller: CrossPairController,
+    scope: CoroutineScope,
+    sharedUris: MutableState<List<Uri>>,
+) {
     var tab by remember { mutableStateOf(CrossPairTab.HOME) }
     val pagerState = rememberPagerState(
         initialPage = TOOLBAR_TABS.indexOf(CrossPairTab.HOME),
@@ -477,7 +518,7 @@ private fun CrossPairApp(controller: CrossPairController, scope: CoroutineScope)
                         .fadingEdges(bottom = pageFadeHeight),
                 ) {
                     when (pageTab) {
-                        CrossPairTab.HOME -> HomeScreen(controller, scope)
+                        CrossPairTab.HOME -> HomeScreen(controller, scope, sharedUris)
                         CrossPairTab.LOGS -> LogsScreen(controller)
                         CrossPairTab.SETTINGS -> SettingsScreen(controller)
                     }
@@ -950,7 +991,11 @@ private fun CrossPairFloatingToolbar(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeScreen(controller: CrossPairController, scope: CoroutineScope) {
+private fun HomeScreen(
+    controller: CrossPairController,
+    scope: CoroutineScope,
+    sharedUris: MutableState<List<Uri>>,
+) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var sheetPeer by remember { mutableStateOf<Peer?>(null) }
@@ -973,6 +1018,14 @@ private fun HomeScreen(controller: CrossPairController, scope: CoroutineScope) {
         if (uris.isEmpty()) return
         scope.launch {
             controller.stageFiles(uris) { file, jobId -> addStaged(listOf(file), jobId) }
+        }
+    }
+
+    LaunchedEffect(sharedUris.value) {
+        val incoming = sharedUris.value
+        if (incoming.isNotEmpty()) {
+            sharedUris.value = emptyList()
+            addUris(incoming)
         }
     }
 
